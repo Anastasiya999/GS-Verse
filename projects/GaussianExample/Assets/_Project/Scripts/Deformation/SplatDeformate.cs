@@ -8,13 +8,23 @@ using Unity.Jobs;
 using Unity.Burst;
 
 
-public class SplatDeformate : MonoBehaviour, IDeformable
+// IInPlaceGpuDeformer: stretch objects use the in-place GPU update; GSBase then runs OnUpdate on a fixed-step clock.
+public class SplatDeformate : MonoBehaviour, IDeformable, IInPlaceGpuDeformer, IDragStrengthProvider
 {
     [SerializeField] private GSVerse _gsVerse;
     public float springForce = 20f;
     public float damping = 5f;
+    [Tooltip("Pull strength for this object (force = hand movement x strength x trigger). " +
+             "0 = use the Default Drag Strength of MeshStretcherController.")]
+    [SerializeField] private float _objectDragStrength = 0f;
+    public float objectDragStrength => _objectDragStrength;
 
     NativeArray<float3> vertexVelocities;
+
+    // Fixed-step physics: drag forces received since the last physics step (their sum = total hand movement in that step)
+    private bool _hasPendingForce;
+    private Vector3 _pendingForce;   // world space
+    private Vector3 _pendingPoint;   // world space, latest
 
     private readonly List<Action> _deferredCleanup = new List<Action>();
 
@@ -32,6 +42,7 @@ public class SplatDeformate : MonoBehaviour, IDeformable
             {
                 _gsVerse.OnInitVertices += Initialize;
                 _gsVerse.OnUpdate += UpdateMesh;
+                _gsVerse.RegisterInPlaceGpuDeformer(); // needed when GSVerse is on another GameObject
             }
             else
             {
@@ -66,13 +77,23 @@ public class SplatDeformate : MonoBehaviour, IDeformable
             vertexVelocities[i] = new float3(0, 0, 0);
         }
     }
+    // deltaTime: Time.deltaTime on the original path, the fixed step (1/referenceFps) on the fast path.
     void UpdateMesh(float deltaTime)
     {
+        if (_gsVerse == null) return;
+        bool fixedStep = _gsVerse.usesFixedStepPhysics;
+
+        // Fast path: apply the drag forces collected since the last step, as one force over this step.
+        if (fixedStep && _hasPendingForce)
+        {
+            ApplyDeformingForce(_pendingPoint, _pendingForce, deltaTime);
+            _hasPendingForce = false;
+            _pendingForce = Vector3.zero;
+            _gsVerse.needsRebuild = true;
+        }
 
         if (ForceModeManager.Instance.CurrentForceMode == ForceMode.Drag)
         {
-            if (_gsVerse == null) return;
-
             var displacedVertices = _gsVerse.GetDisplacedVertices();
             var originalVertices = _gsVerse.originalVertices;
 
@@ -82,7 +103,7 @@ public class SplatDeformate : MonoBehaviour, IDeformable
 
             var springJob = new VertexSpringJob
             {
-                deltaTime = Time.deltaTime,
+                deltaTime = deltaTime,
                 springForce = springForce,
                 damping = damping,
                 uniformScale = _gsVerse.uniformScale,
@@ -94,11 +115,15 @@ public class SplatDeformate : MonoBehaviour, IDeformable
             };
             JobHandle handle = springJob.Schedule(displacedVertices.Length, 64);
             handle.Complete();
+
+            // Fast path: the spring moved the vertices in this step, so upload them.
+            // (On the original path AddDeformingForce sets needsRebuild every frame instead.)
+            if (fixedStep) _gsVerse.needsRebuild = true;
         }
         else
         {
 
-            _gsVerse.needsRebuild = ReturnToOriginalShape();
+            _gsVerse.needsRebuild = ReturnToOriginalShape(deltaTime);
             if (_gsVerse.needsRebuild) _gsVerse.UpdateMesh();
         }
 
@@ -142,7 +167,7 @@ public class SplatDeformate : MonoBehaviour, IDeformable
         }
     }
 
-    bool ReturnToOriginalShape()
+    bool ReturnToOriginalShape(float deltaTime)
     {
         var displaced = _gsVerse.GetDisplacedVertices();
         var original = _gsVerse.GetOriginalVertices();
@@ -153,7 +178,7 @@ public class SplatDeformate : MonoBehaviour, IDeformable
             float3 diff = displaced[i] - original[i];
             float dsq = math.lengthsq(diff);
             if (dsq > maxDispSq) maxDispSq = dsq;
-            displaced[i] = Vector3.Lerp(displaced[i], original[i], Time.deltaTime * 5f);
+            displaced[i] = Vector3.Lerp(displaced[i], original[i], deltaTime * 5f);
         }
 
         return maxDispSq > returnFinishEpsilon * returnFinishEpsilon;
@@ -351,6 +376,24 @@ public class SplatDeformate : MonoBehaviour, IDeformable
     {
         if (!_gsVerse.displacedVertices.IsCreated) return;
 
+        if (_gsVerse.usesFixedStepPhysics)
+        {
+            // Collect until the next physics step: the sum equals the hand movement over that step,
+            // which makes the drag independent of the render frame rate.
+            _pendingForce += force;
+            _pendingPoint = point;
+            _hasPendingForce = true;
+            return;
+        }
+
+        ApplyDeformingForce(point, force, Time.deltaTime);
+        _gsVerse.needsRebuild = true;
+    }
+
+    private void ApplyDeformingForce(Vector3 point, Vector3 force, float deltaTime)
+    {
+        if (!_gsVerse.displacedVertices.IsCreated || !vertexVelocities.IsCreated) return;
+
         Vector3 pointLocal = transform.InverseTransformPoint(point);
         Vector3 forceLocal = transform.InverseTransformDirection(force);
 
@@ -361,13 +404,11 @@ public class SplatDeformate : MonoBehaviour, IDeformable
             pointLocal = pointLocal,
             force = forceLocal,
             uniformScale = _gsVerse.uniformScale,
-            deltaTime = Time.deltaTime
+            deltaTime = deltaTime
         };
 
         JobHandle handle = job.Schedule(_gsVerse.displacedVertices.Length, 64);
         handle.Complete();
-
-        _gsVerse.needsRebuild = true;
     }
 
 

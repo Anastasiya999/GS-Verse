@@ -9,6 +9,15 @@ using GaussianSplatting.Runtime.GaMeS;
 using GaussianSplatting.Shared;
 using GaussianSplatting.Runtime.Utils;
 
+/// <summary>
+/// Marker for deformers that want the in-place GPU update (fast path).
+/// Press deformation (SplatPressDeformate) and stretch deformation (SplatDeformate, SplatSegmentedDeformate) opt in.
+/// Stretch deformers run their physics in OnUpdate, which on the fast path is driven by a fixed-step clock
+/// (see GSBase "Fixed-step physics"), so their spring/damping feel matches the original rebuild path.
+/// A deformer on another GameObject opts in with GSBase.RegisterInPlaceGpuDeformer().
+/// </summary>
+public interface IInPlaceGpuDeformer { }
+
 public class GSBase : MonoBehaviour
 {
     public event Action<Vector3[]> OnInitVertices;
@@ -54,6 +63,45 @@ public class GSBase : MonoBehaviour
     protected int numberPtsPerTriangle = 3;
     protected readonly List<Action> _deferredCleanup = new List<Action>();
 
+    [Tooltip("For objects with a deformer that opts in (press or stretch): update splat pos/rot/scale directly in the existing GPU buffers instead of rebuilding the whole asset. Turn off for the original rebuild path.")]
+    [SerializeField] private bool useInPlaceGpuUpdate = true;
+
+    [Header("Fixed-step physics (fast path only)")]
+    [Tooltip("Run OnUpdate (the deformers' physics) on a fixed clock instead of once per rendered frame. " +
+             "The original rebuild path ran one physics step every second frame (the other frame was spent on the rebuild); " +
+             "a fixed clock reproduces that feel independently of the render frame rate.")]
+    [SerializeField] private bool useFixedStepPhysics = true;
+    [Tooltip("Frame rate the original interaction was designed for (VR headset refresh). One physics step uses dt = 1 / referenceFps.")]
+    [SerializeField] private float referenceFps = 72f;
+    [Tooltip("One physics step every N reference frames. 2 reproduces the original rebuild path.")]
+    [Min(1)][SerializeField] private int framesPerPhysicsStep = 2;
+
+    // Fast-path state
+    private bool _inPlaceGpuUpdateEnabled;           // useInPlaceGpuUpdate && a deformer opted in
+    private NativeArray<int> _identityFaceIndices;   // 0..faceCount-1 for full mode, created lazily
+    private bool _injectedAssetKeepsSplatOrder;      // last injected asset was created without Morton reorder
+    private float _physicsAccumulator;               // fixed-step clock
+
+    /// <summary>
+    /// True when OnUpdate runs on the fixed-step clock (dt = 1/referenceFps). Deformers then accumulate
+    /// AddDeformingForce calls and apply their sum in the next OnUpdate, so the drag does not depend on the frame rate.
+    /// </summary>
+    public bool usesFixedStepPhysics => useFixedStepPhysics && _inPlaceGpuUpdateEnabled;
+
+    /// <summary>
+    /// Opt in to the in-place GPU update from a deformer that is not on this GameObject (GetComponent would not find it).
+    /// Safe to call before or after initialization: if the current asset was built with Morton reorder, it is rebuilt
+    /// once without it so the fast path can be used.
+    /// </summary>
+    public void RegisterInPlaceGpuDeformer()
+    {
+        if (!useInPlaceGpuUpdate || _inPlaceGpuUpdateEnabled)
+            return;
+        _inPlaceGpuUpdateEnabled = true;
+        if (_asset != null && _inputSplatsData.IsCreated && !isCreateAssetJobActive && !_injectedAssetKeepsSplatOrder)
+            CreateAsset();
+    }
+
     #region Unity lifecycle
     private void Awake()
     {
@@ -85,16 +133,77 @@ public class GSBase : MonoBehaviour
             return;
         }
 
-        OnUpdate?.Invoke(Time.deltaTime);
+        if (usesFixedStepPhysics)
+        {
+            // Fixed clock: one physics step of dt = 1/referenceFps every framesPerPhysicsStep reference frames,
+            // independent of the render frame rate. Uploads happen only after a step changed the shape.
+            float stepDt = 1f / math.max(1f, referenceFps);
+            float stepPeriod = stepDt * framesPerPhysicsStep;
+            _physicsAccumulator += Time.deltaTime;
+            int steps = 0;
+            while (_physicsAccumulator >= stepPeriod && steps < 4)
+            {
+                _physicsAccumulator -= stepPeriod;
+                OnUpdate?.Invoke(stepDt);
+                steps++;
+            }
+            if (steps == 4) _physicsAccumulator = 0f; // very long frame: drop the backlog instead of spiralling
+        }
+        else
+        {
+            OnUpdate?.Invoke(Time.deltaTime);
+        }
 
 
         if (!isCreateAssetJobActive && _needsRebuild)
         {
-
-            mesh.SetVertices(_displacedVertices);
-            ScheduleAssetRebuild();
-            _needsRebuild = false;
+            if (CanUseInPlaceGpuUpdate(out var faceIndices))
+            {
+                // Fast path: one Burst pass straight into the GPU buffers, no asset rebuild.
+                // If the renderer isn't ready yet (GPU resources not created), retry next frame.
+                if (GaMeSUtils.TryUpdateSplatsFromMesh(_splatRenderer, _displacedVertices, _triangles, faceIndices,
+                        _decodedAlphasNative, _decodedScalesNative, numberPtsPerTriangle))
+                {
+                    _needsRebuild = false;
+                    OnSplatsUpdatedInPlace();
+                }
+            }
+            else
+            {
+                mesh.SetVertices(_displacedVertices);
+                ScheduleAssetRebuild();
+                _needsRebuild = false;
+            }
         }
+    }
+
+    /// <summary>
+    /// Which mesh faces own splats, in splat order (face t owns splats t*ptsPerFace .. t*ptsPerFace+ptsPerFace-1).
+    /// Full mode: every face (identity). Override for modes that only use a subset of faces.
+    /// </summary>
+    protected virtual bool TryGetSplatFaceIndices(out NativeArray<int> faceIndices)
+    {
+        if (!_identityFaceIndices.IsCreated)
+            _identityFaceIndices = GaMeSUtils.CreateIdentityFaceIndices(_asset.splatCount, numberPtsPerTriangle, _triangles.Length / 3, Allocator.Persistent);
+        faceIndices = _identityFaceIndices;
+        return true;
+    }
+
+    bool CanUseInPlaceGpuUpdate(out NativeArray<int> faceIndices)
+    {
+        faceIndices = default;
+        if (!_inPlaceGpuUpdateEnabled || !_injectedAssetKeepsSplatOrder || _splatRenderer == null || !_splatRenderer.SupportsInPlaceDeformUpdate)
+            return false;
+        if (!TryGetSplatFaceIndices(out faceIndices) || !faceIndices.IsCreated)
+            return false;
+        // splat layout must match the injected asset exactly, otherwise use the old full rebuild
+        return faceIndices.Length * numberPtsPerTriangle == _inputSplatsData.Length;
+    }
+
+    /// <summary>Called after the splats were updated in place. Keeps the CPU mesh in sync (used e.g. by colliders).</summary>
+    protected virtual void OnSplatsUpdatedInPlace()
+    {
+        _mesh.SetVertices(_displacedVertices);
     }
     void InitializeRendererAndAsset()
     {
@@ -151,6 +260,9 @@ public class GSBase : MonoBehaviour
         DisposeIfCreated(ref _triangles);
         DisposeIfCreated(ref _displacedVertices);
         DisposeIfCreated(ref _originalVertices);
+
+        // Fast-path helpers
+        DisposeIfCreated(ref _identityFaceIndices);
     }
 
     private void OnDestroy()
@@ -184,6 +296,10 @@ public class GSBase : MonoBehaviour
     #region Initialization
     public void InitializeSafely()
     {
+        // GetComponent works regardless of Awake order, so this is known before the first asset is created.
+        // A deformer on another GameObject may already have registered (RegisterInPlaceGpuDeformer) - keep that.
+        _inPlaceGpuUpdateEnabled = useInPlaceGpuUpdate && (_inPlaceGpuUpdateEnabled || GetComponent<IInPlaceGpuDeformer>() != null);
+
         InitializeRendererAndAsset();
 
         DecodeAssetData();
@@ -338,8 +454,12 @@ public class GSBase : MonoBehaviour
     {
         if (_creator != null && _asset)
         {
-            var newAsset = _creator.CreateAsset("new asset", _inputSplatsData, _asset.alphaData, _asset.scaleData, _asset.pointCloudPath);
+            // Without Morton reorder GPU splat i == _inputSplatsData[i], which the in-place GPU update requires.
+            // Objects without the fast path keep the original Morton reorder.
+            bool keepSplatOrder = _inPlaceGpuUpdateEnabled;
+            var newAsset = _creator.CreateAsset("new asset", _inputSplatsData, _asset.alphaData, _asset.scaleData, _asset.pointCloudPath, reorderMorton: !keepSplatOrder);
             _splatRenderer.InjectAsset(newAsset);
+            _injectedAssetKeepsSplatOrder = keepSplatOrder;
 
         }
     }

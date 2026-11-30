@@ -34,5 +34,30 @@ public class GSVerse : GSBase
 
         }
     }
+
+    [Tooltip("Minimum seconds between MeshCollider re-cooks while deforming with the in-place GPU update (convex cooking is expensive). The final shape is always applied. 0 = re-cook on every update.")]
+    [SerializeField] private float colliderUpdateInterval = 0.1f;
+    private bool _colliderDirty;
+    private float _lastColliderUpdateTime = float.NegativeInfinity;
+
+    protected override void OnSplatsUpdatedInPlace()
+    {
+        base.OnSplatsUpdatedInPlace();
+        if (needsColliderUpdate)
+            _colliderDirty = true;
+    }
+
+    private void LateUpdate()
+    {
+        if (!_colliderDirty || meshCollider == null)
+            return;
+        if (Time.unscaledTime - _lastColliderUpdateTime < colliderUpdateInterval)
+            return;
+
+        meshCollider.sharedMesh = null;   // clear reference
+        meshCollider.sharedMesh = _mesh;  // re-assign (re-cooks)
+        _lastColliderUpdateTime = Time.unscaledTime;
+        _colliderDirty = false;
+    }
 }
 

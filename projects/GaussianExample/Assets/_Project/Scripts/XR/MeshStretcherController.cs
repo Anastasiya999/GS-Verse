@@ -4,6 +4,14 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.XR.Interaction.Toolkit.Interactors;
 
+/// <summary>
+/// Implemented by deformers that set their own pull strength. MeshStretcherController uses it instead of its
+/// Default Drag Strength when the value is > 0, so the strength can be tuned per object on the object itself.
+/// </summary>
+public interface IDragStrengthProvider
+{
+    float objectDragStrength { get; }
+}
 
 public class MeshStretcherController : MonoBehaviour
 {
@@ -19,8 +27,18 @@ public class MeshStretcherController : MonoBehaviour
 
     [Header("Deformation Settings")]
     public float forceOffset = 0.01f;
+    [Tooltip("Default pull strength (force = hand movement x strength x trigger). " +
+             "Used for every object whose deformer has Object Drag Strength = 0; a value > 0 on the deformer replaces it for that object.")]
     public float dragStrength = 100f;
     public float rayLength = 5f;
+
+    /// <summary>The pull strength actually applied to <paramref name="deformer"/>: its own value if set, else the default.</summary>
+    public float GetDragStrength(IDeformable deformer)
+    {
+        if (deformer is IDragStrengthProvider p && p.objectDragStrength > 0f)
+            return p.objectDragStrength;
+        return dragStrength;
+    }
 
     // Track separate state for each hand
     private HandState leftHand = new HandState();
@@ -158,7 +176,7 @@ public class MeshStretcherController : MonoBehaviour
                 float triggerValue = hand.stretchAction?.action?.ReadValue<float>() ?? 1f;
 
 
-                Vector3 worldForce = drag * dragStrength * triggerValue;
+                Vector3 worldForce = drag * GetDragStrength(hand.currentDeformer) * triggerValue;
 
                 hand.currentDeformer.AddDeformingForce(currentPoint, worldForce);
 
