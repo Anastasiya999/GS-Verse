@@ -7,13 +7,22 @@ using System;
 using Unity.Jobs;
 using Unity.Burst;
 
-public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
+// IInPlaceGpuDeformer: stretch objects use the in-place GPU update; GSBase then runs OnUpdate on a fixed-step clock.
+public class SplatSegmentedDeformate : MonoBehaviour, IDeformable, IInPlaceGpuDeformer, IDragStrengthProvider
 {
     public float springForce = 20f;
-    public float dragStrength = 100.0f;
+    [Tooltip("Pull strength for this object (force = hand movement x strength x trigger). " +
+             "0 = use the Default Drag Strength of MeshStretcherController.")]
+    [SerializeField] private float _objectDragStrength = 0f;
+    public float objectDragStrength => _objectDragStrength;
     float uniformScale = 1f;
     public float damping = 5f;
     NativeArray<float3> vertexVelocities;
+
+    // Fixed-step physics: drag forces received since the last physics step (their sum = total hand movement in that step)
+    private bool _hasPendingForce;
+    private Vector3 _pendingForce;   // world space
+    private Vector3 _pendingPoint;   // world space, latest
 
     private readonly List<Action> _deferredCleanup = new List<Action>();
 
@@ -32,6 +41,7 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
             {
                 _gsVerse.OnInitVertices += Initialize;
                 _gsVerse.OnUpdate += UpdateMesh;
+                _gsVerse.RegisterInPlaceGpuDeformer(); // GSVerseSegmented may be on another GameObject
 
                 if (_gsVerse.originalVertices.IsCreated && _gsVerse.mesh != null)
                 {
@@ -52,13 +62,23 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
 
     }
 
+    // deltaTime: Time.deltaTime on the original path, the fixed step (1/referenceFps) on the fast path.
     void UpdateMesh(float deltaTime)
     {
+        if (_gsVerse == null) return;
+        bool fixedStep = _gsVerse.usesFixedStepPhysics;
+
+        // Fast path: apply the drag forces collected since the last step, as one force over this step.
+        if (fixedStep && _hasPendingForce)
+        {
+            ApplyDeformingForce(_pendingPoint, _pendingForce, deltaTime);
+            _hasPendingForce = false;
+            _pendingForce = Vector3.zero;
+            _gsVerse.needsRebuild = true;
+        }
 
         if (ForceModeManager.Instance.CurrentForceMode == ForceMode.Drag)
         {
-            if (_gsVerse == null) return;
-
             var displacedVertices = _gsVerse.GetDisplacedVertices();
             var originalVertices = _gsVerse.originalVertices;
             var selectedVertexWeights = _gsVerse.selectedVertexWeights;
@@ -86,12 +106,16 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
             };
             JobHandle handle = springJob.Schedule(selectedVertexIndices.Length, 64);
             handle.Complete();
+
+            // Fast path: the spring moved the vertices in this step, so upload them.
+            // (On the original path AddDeformingForce sets needsRebuild every frame instead.)
+            if (fixedStep) _gsVerse.needsRebuild = true;
         }
 
 
         if (ForceModeManager.Instance.CurrentForceMode == ForceMode.None)
         {
-            _gsVerse.needsRebuild = ReturnToOriginalShapeSelected();
+            _gsVerse.needsRebuild = ReturnToOriginalShapeSelected(deltaTime);
         }
 
     }
@@ -152,7 +176,7 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
         _deferredCleanup.Clear();
     }
 
-    bool ReturnToOriginalShapeSelected()
+    bool ReturnToOriginalShapeSelected(float deltaTime)
     {
         var displaced = _gsVerse.GetDisplacedVertices();
         var original = _gsVerse.GetOriginalVertices();
@@ -164,7 +188,7 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
             float3 diff = displaced[index] - original[index];
             float dsq = math.lengthsq(diff);
             if (dsq > maxDispSq) maxDispSq = dsq;
-            displaced[index] = Vector3.Lerp(displaced[index], original[index], Time.deltaTime * 5f);
+            displaced[index] = Vector3.Lerp(displaced[index], original[index], deltaTime * 5f);
         }
 
         return maxDispSq > returnFinishEpsilon * returnFinishEpsilon;
@@ -264,6 +288,22 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
 
     public void AddDeformingForce(Vector3 point, Vector3 force)
     {
+        if (_gsVerse != null && _gsVerse.usesFixedStepPhysics)
+        {
+            // Collect until the next physics step: the sum equals the hand movement over that step,
+            // which makes the drag independent of the render frame rate.
+            _pendingForce += force;
+            _pendingPoint = point;
+            _hasPendingForce = true;
+            return;
+        }
+
+        if (ApplyDeformingForce(point, force, Time.deltaTime))
+            _gsVerse.needsRebuild = true;
+    }
+
+    private bool ApplyDeformingForce(Vector3 point, Vector3 force, float deltaTime)
+    {
         Vector3 pointLocal = transform.InverseTransformPoint(point);
         Vector3 forceLocal = transform.InverseTransformDirection(force);
 
@@ -274,7 +314,7 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
         if (!displacedVertices.IsCreated || !originalVertices.IsCreated || !vertexVelocities.IsCreated)
         {
             Debug.Log($"not adding force | disp:{displacedVertices.IsCreated} orig:{originalVertices.IsCreated} vel:{vertexVelocities.IsCreated}");
-            return;
+            return false;
         }
 
 
@@ -286,13 +326,12 @@ public class SplatSegmentedDeformate : MonoBehaviour, IDeformable
             pointLocal = pointLocal,
             force = forceLocal,
             uniformScale = uniformScale,
-            deltaTime = Time.deltaTime
+            deltaTime = deltaTime
         };
 
         JobHandle handle = job.Schedule(selectedVertexIndices.Length, 64);
         handle.Complete();
-        _gsVerse.needsRebuild = true;
-
+        return true;
     }
 
     public void AddPressForce(Vector3 point, Vector3 pressNormal)

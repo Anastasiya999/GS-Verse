@@ -47,6 +47,13 @@ public class GSVerseSegmented : GSBase
 
     #region Initialization
 
+    // Only the faces inside the bounding box own splats, in the same order as CreateAssetDataJobSelected.
+    protected override bool TryGetSplatFaceIndices(out NativeArray<int> faceIndices)
+    {
+        faceIndices = _originalTriangleIndices;
+        return _originalTriangleIndices.IsCreated;
+    }
+
     protected override void ScheduleAssetRebuild()
     {
         _faceVertices = SplatMathUtils.GetMeshFaceSelectedVerticesNative(displacedVertices, _triangles, _originalTriangleIndices, Allocator.Persistent);

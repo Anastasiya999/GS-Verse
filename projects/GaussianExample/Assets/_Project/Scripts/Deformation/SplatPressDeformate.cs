@@ -11,7 +11,8 @@ using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEngine;
 
-public class SplatPressDeformate : MonoBehaviour, IDeformable
+// IInPlaceGpuDeformer: press objects use the in-place GPU update (fast path) in GSBase.
+public class SplatPressDeformate : MonoBehaviour, IDeformable, IInPlaceGpuDeformer
 {
     public float springForce = 10f;
     public float damping = 2f;
@@ -20,6 +21,7 @@ public class SplatPressDeformate : MonoBehaviour, IDeformable
     public float damageFalloff = 1.0f;
 
     NativeArray<float3> vertexVelocities;
+    private NativeArray<float> maxDeviationResult; // 1-element result of MaxDeviationJob, created lazily
     private readonly List<Action> _deferredCleanup = new List<Action>();
 
     [SerializeField] private GSVerse _gsVerse;
@@ -173,18 +175,20 @@ public class SplatPressDeformate : MonoBehaviour, IDeformable
 
     public bool IsMaxDeformed()
     {
-        // compute maximum deviation from original vertices
-        var displacedVertices = _gsVerse.displacedVertices;
-        var originalVertices = _gsVerse.originalVertices;
-        var uniformScale = _gsVerse.uniformScale;
-        float maxDeviation = 0f;
-        for (int i = 0; i < displacedVertices.Length; i++)
-        {
-            float d = Vector3.Distance(displacedVertices[i], originalVertices[i]);
-            if (d * uniformScale > maxDeviation) maxDeviation = d;
-        }
+        // Same loop as before, just Burst-compiled (previously a main-thread loop on every press frame).
+        // It intentionally keeps the original comparison quirk - see GaMeSUtils.MaxDeviationJob.
+        if (!maxDeviationResult.IsCreated)
+            maxDeviationResult = new NativeArray<float>(1, Allocator.Persistent);
 
-        return maxDeviation >= maxDeform;
+        new GaMeSUtils.MaxDeviationJob
+        {
+            m_Displaced = _gsVerse.displacedVertices,
+            m_Original = _gsVerse.originalVertices,
+            m_UniformScale = _gsVerse.uniformScale,
+            m_MaxDistance = maxDeviationResult
+        }.Run();
+
+        return maxDeviationResult[0] >= maxDeform;
     }
 
 
@@ -292,6 +296,7 @@ public class SplatPressDeformate : MonoBehaviour, IDeformable
         RunDeferredCleanup();
 
         DisposeIfCreated(ref vertexVelocities);
+        DisposeIfCreated(ref maxDeviationResult);
 
     }
 

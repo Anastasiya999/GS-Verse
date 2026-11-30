@@ -54,7 +54,12 @@ namespace GaussianSplatting.Runtime
             return inputSplats;
         }
 
-        public unsafe GaussianSplatRuntimeAsset CreateAsset(string name, NativeArray<InputSplatData> inputSplats, TextAsset alphaData, TextAsset scaleData, string pointCloudPath, GaussianSplatAsset.CameraInfo[] cameras = null)
+        /// <param name="reorderMorton">
+        /// Morton reordering improves memory locality for static splats, but it shuffles splat indices.
+        /// Pass false for deformable (GaMeS) objects so GPU splat i == input splat i, which enables
+        /// GaussianSplatRenderer's in-place deformation update (no asset rebuild per deformation).
+        /// </param>
+        public unsafe GaussianSplatRuntimeAsset CreateAsset(string name, NativeArray<InputSplatData> inputSplats, TextAsset alphaData, TextAsset scaleData, string pointCloudPath, GaussianSplatAsset.CameraInfo[] cameras = null, bool reorderMorton = true)
         {
             if (inputSplats.Length == 0)
             {
@@ -73,7 +78,8 @@ namespace GaussianSplatting.Runtime
 
 
 
-            GaussianSplatAssetCreateTask.ReorderMorton(inputSplats, boundsMin, boundsMax);
+            if (reorderMorton)
+                GaussianSplatAssetCreateTask.ReorderMorton(inputSplats, boundsMin, boundsMax);
 
             GaussianSplatAssetCreateTask.LinearizeData(inputSplats);
 

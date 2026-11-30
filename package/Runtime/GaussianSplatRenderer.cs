@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
+using Unity.Jobs;
 using Unity.Mathematics;
 using Unity.Profiling;
 using Unity.Profiling.LowLevel;
@@ -121,9 +122,8 @@ namespace GaussianSplatting.Runtime
                 // sort
                 var matrix = gs.transform.localToWorldMatrix;
 
-                if (gs.m_FrameCounter % gs.m_SortNthFrame == 0)
+                if (gs.ShouldSortForCamera(cam))
                     gs.SortPoints(cmb, cam, matrix);
-                ++gs.m_FrameCounter;
 
                 // cache view
                 kvp.Item2.Clear();
@@ -395,6 +395,95 @@ namespace GaussianSplatting.Runtime
             m_injectedAsset = injectedAsset;
         }
 
+        // --- In-place deformation update (GaMeS) ---------------------------------------------
+        // Instead of rebuilding the whole asset + all GPU resources on every deformation, deformers
+        // can overwrite only position / rotation / scale in the already existing GPU buffers.
+
+        NativeArray<float3> m_DeformPosStaging;
+        NativeArray<uint4> m_DeformOtherStaging;
+
+        /// <summary>True when the current asset's data layout allows in-place geometry updates.</summary>
+        public bool SupportsInPlaceDeformUpdate =>
+            asset != null &&
+            asset.posFormat == GaussianSplatAsset.VectorFormat.Float32 &&
+            asset.scaleFormat == GaussianSplatAsset.VectorFormat.Float32 &&
+            asset.shFormat < GaussianSplatAsset.SHFormat.Cluster64k &&
+            // with chunks, the shader treats positions/scales as chunk-relative values, so raw writes would be wrong
+            (asset.chunkData == null || asset.chunkData.dataSize == 0);
+
+        /// <summary>True when GPU resources for the current asset exist and hold <paramref name="count"/> splats.</summary>
+        public bool IsReadyForInPlaceDeformUpdate(int count) =>
+            SupportsInPlaceDeformUpdate &&
+            m_GpuPosData != null && m_GpuOtherData != null &&
+            !m_GpuChunksValid &&
+            ReferenceEquals(m_PrevAsset, asset) &&
+            m_SplatCount == count;
+
+        /// <summary>
+        /// Writes new splat positions / rotations / log-scales directly into the GPU buffers.
+        /// Splat order must match the order used when the asset was created (i.e. asset created without Morton reorder).
+        /// Returns false (and does nothing) if the renderer is not ready yet.
+        /// </summary>
+        public bool TryUpdateDeformedSplats(NativeArray<float3> positions, NativeArray<quaternion> rotations, NativeArray<float3> logScales)
+        {
+            int count = positions.Length;
+            if (rotations.Length != count || logScales.Length != count)
+                return false;
+            if (!TryGetDeformStaging(count, out var pos, out var other))
+                return false;
+
+            new GaMeS.GaMeSUtils.EncodeDeformedSplatsJob
+            {
+                m_InputPos = positions,
+                m_InputRot = rotations,
+                m_InputLogScale = logScales,
+                m_OutPos = pos,
+                m_OutOther = other
+            }.Schedule(count, 4096).Complete();
+
+            UploadDeformStaging(count);
+            return true;
+        }
+
+        /// <summary>
+        /// Returns reusable CPU staging arrays in GPU layout (pos: float3, other: rot+scale as uint4)
+        /// so a deformer can fill them directly (e.g. with GaMeSUtils.DeformSplatsToGpuJob), then call UploadDeformStaging.
+        /// Returns false if the renderer is not ready for <paramref name="count"/> splats yet.
+        /// </summary>
+        public bool TryGetDeformStaging(int count, out NativeArray<float3> pos, out NativeArray<uint4> other)
+        {
+            pos = default;
+            other = default;
+            if (!IsReadyForInPlaceDeformUpdate(count))
+                return false;
+
+            if (!m_DeformPosStaging.IsCreated || m_DeformPosStaging.Length != count)
+            {
+                DisposeDeformStaging();
+                m_DeformPosStaging = new NativeArray<float3>(count, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                m_DeformOtherStaging = new NativeArray<uint4>(count, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            }
+            pos = m_DeformPosStaging;
+            other = m_DeformOtherStaging;
+            return true;
+        }
+
+        /// <summary>Uploads the staging arrays (filled after TryGetDeformStaging) into the GPU buffers.</summary>
+        public void UploadDeformStaging(int count)
+        {
+            if (!IsReadyForInPlaceDeformUpdate(count) || !m_DeformPosStaging.IsCreated || m_DeformPosStaging.Length != count)
+                return;
+            // Buffers are raw (stride 4); upload as uints. Pos: 3 uints/splat, Other: 4 uints/splat.
+            m_GpuPosData.SetData(m_DeformPosStaging.Reinterpret<uint>(UnsafeUtility.SizeOf<float3>()), 0, 0, count * 3);
+            m_GpuOtherData.SetData(m_DeformOtherStaging.Reinterpret<uint>(UnsafeUtility.SizeOf<uint4>()), 0, 0, count * 4);
+        }
+
+        void DisposeDeformStaging()
+        {
+            if (m_DeformPosStaging.IsCreated) m_DeformPosStaging.Dispose();
+            if (m_DeformOtherStaging.IsCreated) m_DeformOtherStaging.Dispose();
+        }
+
         void CreateResourcesForAsset()
         {
             if (!HasValidAsset)
@@ -581,6 +670,7 @@ namespace GaussianSplatting.Runtime
             DisposeBuffer(ref m_GpuEditCutouts);
 
             m_SorterArgs.resources.Dispose();
+            DisposeDeformStaging();
 
             m_SplatCount = 0;
             m_GpuChunksValid = false;
@@ -636,6 +726,41 @@ namespace GaussianSplatting.Runtime
             m_CSSplatUtilities.GetKernelThreadGroupSizes((int)KernelIndices.CalcViewData, out uint gsX, out _, out _);
             cmb.DispatchCompute(m_CSSplatUtilities, (int)KernelIndices.CalcViewData, (m_GpuView.count + (int)gsX - 1) / (int)gsX, 1, 1);
         }
+
+        int m_LastSortFrame = -1;
+        int m_LastCountedFrame = -1;
+        Camera m_LastSortCamera;
+
+        /// <summary>
+        /// Decides whether to re-sort splats for this camera render.
+        /// - Multi-pass stereo VR renders the same Camera twice per frame (once per eye). The eyes are ~6 cm apart,
+        ///   so the order from the first eye is reused for the second instead of sorting again.
+        /// - m_SortNthFrame now counts real frames (previously every eye/camera render advanced the counter).
+        /// </summary>
+        internal bool ShouldSortForCamera(Camera cam)
+        {
+            int frame = Time.frameCount;
+
+            // second eye (or any repeat render) of the same camera in the same frame -> reuse order
+            if (frame == m_LastSortFrame && cam == m_LastSortCamera)
+                return false;
+
+            if (frame != m_LastCountedFrame)
+            {
+                m_LastCountedFrame = frame;
+                ++m_FrameCounter;
+            }
+
+            // a different camera (e.g. editor Scene view) always needs its own order
+            bool sort = cam != m_LastSortCamera || m_SortNthFrame <= 1 || m_FrameCounter % m_SortNthFrame == 0;
+            if (sort)
+            {
+                m_LastSortFrame = frame;
+                m_LastSortCamera = cam;
+            }
+            return sort;
+        }
+
         internal void SortPoints(CommandBuffer cmd, Camera cam, Matrix4x4 matrix)
         {
             if (cam.cameraType == CameraType.Preview)

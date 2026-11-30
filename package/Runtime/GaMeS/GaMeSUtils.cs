@@ -458,6 +458,174 @@ namespace GaussianSplatting.Runtime.GaMeS
             return alphas;
         }
 
+        // --- In-place GPU update (fast path) ---------------------------------------------------
+
+        /// <summary>
+        /// Encodes deformed splat geometry straight into the GPU layout used by runtime assets with
+        /// Float32 position/scale formats (the default of GaussianSplatRuntimeAssetCreator):
+        ///   pos   : float3 (12 bytes)
+        ///   other : uint rotation (10.10.10.2 smallest-3) + float3 linear scale (16 bytes)
+        /// Matches CreateAssetDataJob -> LinearizeData -> CreatePositionsData/CreateOtherData exactly,
+        /// but skips color/SH, which never change during deformation.
+        /// </summary>
+        [BurstCompile]
+        public struct EncodeDeformedSplatsJob : IJobParallelFor
+        {
+            [ReadOnly] public NativeArray<float3> m_InputPos;
+            [ReadOnly] public NativeArray<quaternion> m_InputRot;
+            [ReadOnly] public NativeArray<float3> m_InputLogScale;
+
+            [WriteOnly] public NativeArray<float3> m_OutPos;
+            [WriteOnly] public NativeArray<uint4> m_OutOther;
+
+            public void Execute(int i)
+            {
+                m_OutPos[i] = m_InputPos[i];
+                m_OutOther[i] = EncodeOther(m_InputRot[i].value, m_InputLogScale[i]);
+            }
+        }
+
+        /// <summary>
+        /// GPU "other" data for Float32 scale format: rotation (10.10.10.2) + linear scale.
+        /// Same as LinearizeData + CreateOtherData. <paramref name="rotValue"/> is the raw value as stored in InputSplatData.rot.
+        /// </summary>
+        public static uint4 EncodeOther(float4 rotValue, float3 logScale)
+        {
+            float4 q = GaussianUtils.NormalizeSwizzleRotation(rotValue);
+            q = GaussianUtils.PackSmallest3Rotation(q);
+            uint rotEnc = (uint)(q.x * 1023.5f) | ((uint)(q.y * 1023.5f) << 10) | ((uint)(q.z * 1023.5f) << 20) | ((uint)(q.w * 3.5f) << 30);
+            float3 scale = GaussianUtils.LinearScale(logScale);
+            return new uint4(rotEnc, math.asuint(scale));
+        }
+
+        /// <summary>
+        /// One-pass deformation: mesh vertices -> splat pos/rot/scale -> GPU encoded data.
+        /// Replaces GetMeshFace*VerticesNative + CreateXYZData* + CreateScaleRotationData* + CreateAssetDataJob* + asset rebuild,
+        /// with no per-frame allocations. Runs per face (face basis computed once for all its splats).
+        /// Output splat k = t * ptsPerFace + p, where t indexes m_FaceIndices (same order as CreateAssetDataJob[Selected]).
+        /// </summary>
+        [BurstCompile]
+        public struct DeformSplatsToGpuJob : IJobParallelFor
+        {
+            [ReadOnly] public NativeArray<float3> m_Vertices;     // displaced mesh vertices
+            [ReadOnly] public NativeArray<int> m_Triangles;       // mesh index buffer
+            [ReadOnly] public NativeArray<int> m_FaceIndices;     // which mesh faces own splats (identity in full mode)
+            [ReadOnly] public NativeArray<float3> m_Alphas;       // per splat, indexed by originalFace * ptsPerFace + p
+            [ReadOnly] public NativeArray<float> m_Scales;        // per splat, same indexing
+            public int m_PtsPerFace;
+
+            [NativeDisableParallelForRestriction][WriteOnly] public NativeArray<float3> m_OutPos;
+            [NativeDisableParallelForRestriction][WriteOnly] public NativeArray<uint4> m_OutOther;
+
+            public void Execute(int t)
+            {
+                int face = m_FaceIndices[t];
+                int b = face * 3;
+                float3 v0 = m_Vertices[m_Triangles[b]];
+                float3 v1 = m_Vertices[m_Triangles[b + 1]];
+                float3 v2 = m_Vertices[m_Triangles[b + 2]];
+
+                // Face frame - identical math to CreateRotationsAndScalesJob
+                float3 normal = math.normalize(math.cross(v1 - v0, v2 - v0));
+                float3 centroid = (v0 + v1 + v2) / 3.0f;
+                float3 basis1 = math.normalize(v1 - centroid);
+                float3 v2Init = v2 - centroid;
+                float3 basis2 = math.normalize(v2Init - math.dot(v2Init, normal) * normal - math.dot(v2Init, basis1) * basis1);
+
+                float s0 = 1e-8f;
+                float s1 = math.length(v1 - centroid) / 2.0f;
+                float s2 = math.dot(v2Init, basis2) / 2.0f;
+
+                quaternion q = quaternion.LookRotationSafe(basis2, basis1);
+                float4 rotValue = new float4(q.value.w, q.value.x, q.value.y, q.value.z); // same "reordered" layout as CreateRotationsAndScalesJob
+
+                int srcBase = face * m_PtsPerFace;
+                int dstBase = t * m_PtsPerFace;
+                for (int p = 0; p < m_PtsPerFace; p++)
+                {
+                    int src = srcBase + p;
+                    int dst = dstBase + p;
+
+                    float3 a = m_Alphas[src];
+                    m_OutPos[dst] = a.x * v0 + a.y * v1 + a.z * v2;
+
+                    float sf = m_Scales[src];
+                    float3 logScale = new float3(
+                        math.log(math.max(0, sf * s0) + s0),
+                        math.log(math.max(0, sf * s1) + s0),
+                        math.log(math.max(0, sf * s2) + s0));
+
+                    m_OutOther[dst] = EncodeOther(rotValue, logScale);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Fast path shared by all GaMeS deformers: recomputes every splat from the deformed mesh in one Burst pass
+        /// and writes pos/rot/scale straight into the renderer's existing GPU buffers (no asset rebuild).
+        /// Requires the injected asset to have been created with reorderMorton: false.
+        /// Returns false when the renderer isn't ready yet (GPU resources not created) - just try again next frame.
+        /// </summary>
+        public static bool TryUpdateSplatsFromMesh(
+            GaussianSplatRenderer renderer,
+            NativeArray<float3> vertices, NativeArray<int> triangles, NativeArray<int> faceIndices,
+            NativeArray<float3> alphas, NativeArray<float> scales, int ptsPerFace)
+        {
+            int count = faceIndices.Length * ptsPerFace;
+            if (renderer == null || !renderer.TryGetDeformStaging(count, out var pos, out var other))
+                return false;
+
+            new DeformSplatsToGpuJob
+            {
+                m_Vertices = vertices,
+                m_Triangles = triangles,
+                m_FaceIndices = faceIndices,
+                m_Alphas = alphas,
+                m_Scales = scales,
+                m_PtsPerFace = ptsPerFace,
+                m_OutPos = pos,
+                m_OutOther = other
+            }.Schedule(faceIndices.Length, 256).Complete();
+
+            renderer.UploadDeformStaging(count);
+            return true;
+        }
+
+        /// <summary>Identity face list 0..n-1 for deformers where every mesh face owns splats (full mode).</summary>
+        public static NativeArray<int> CreateIdentityFaceIndices(int splatCount, int ptsPerFace, int meshFaceCount, Allocator allocator)
+        {
+            int faceCount = math.min(splatCount / ptsPerFace, meshFaceCount);
+            var result = new NativeArray<int>(faceCount, allocator, NativeArrayOptions.UninitializedMemory);
+            for (int i = 0; i < faceCount; i++) result[i] = i;
+            return result;
+        }
+
+        /// <summary>
+        /// Burst port of SplatPressDeformate.IsMaxDeformed's original loop, kept identical in behaviour:
+        ///   if (d * uniformScale > maxDeviation) maxDeviation = d;
+        /// Note this compares the scaled distance but stores the unscaled one, so for scale != 1 the result is NOT the
+        /// true maximum. The existing maxDeform tuning depends on this, so it is preserved on purpose.
+        /// </summary>
+        [BurstCompile]
+        public struct MaxDeviationJob : IJob
+        {
+            [ReadOnly] public NativeArray<float3> m_Displaced;
+            [ReadOnly] public NativeArray<float3> m_Original;
+            public float m_UniformScale;
+            [WriteOnly] public NativeArray<float> m_MaxDistance;
+
+            public void Execute()
+            {
+                float maxDeviation = 0f;
+                for (int i = 0; i < m_Displaced.Length; i++)
+                {
+                    float d = math.distance(m_Displaced[i], m_Original[i]);
+                    if (d * m_UniformScale > maxDeviation) maxDeviation = d;
+                }
+                m_MaxDistance[0] = maxDeviation;
+            }
+        }
+
         [BurstCompile]
         public struct CreateAssetDataJob : IJobParallelFor
         {
